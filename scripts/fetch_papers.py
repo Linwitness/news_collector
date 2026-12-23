@@ -17,6 +17,7 @@ import feedparser
 import requests
 
 from fetch_news import clean_html, parse_published
+from textmatch import keyword_pattern, same_work, title_words
 
 HEADERS = {
     "User-Agent": (
@@ -55,8 +56,6 @@ def load_config(base_dir: str):
 
 # Corrections and retraction notices are not new research.
 NOT_RESEARCH = re.compile(r"^\s*(corrigendum|erratum|retraction|retracted|correction to|withdrawn|expression of concern)\b", re.I)
-STOPWORDS = {"with", "from", "using", "based", "under", "their", "toward", "towards", "into",
-             "via", "for", "and", "the", "of", "in", "on", "a", "an", "to", "by", "at", "as"}
 
 
 def title_key(title: str) -> str:
@@ -64,18 +63,6 @@ def title_key(title: str) -> str:
     A trailing "[Slides]"/"[Poster]" (OSTI lists talks separately) is ignored."""
     title = re.sub(r"\s*\[[^\]]*\]\s*$", "", title)
     return re.sub(r"[^a-z0-9]", "", title.lower())[:120]
-
-
-def _title_words(title: str) -> set:
-    return {w for w in re.findall(r"[a-z0-9]+", title.lower()) if len(w) > 2 and w not in STOPWORDS}
-
-
-def _same_work(a: set, b: set) -> bool:
-    """Titles that share most of their words are versions of one work (e.g. a
-    preprint, its dataset and its journal paper under slightly different titles)."""
-    if len(a) < 4 or len(b) < 4:
-        return False
-    return len(a & b) / len(a | b) >= 0.6
 
 
 def _authors(names: list) -> str:
@@ -284,13 +271,6 @@ def fetch_rss(source: dict, cutoff: datetime) -> list[dict]:
 # Scoring, dedup and seen-state
 # ---------------------------------------------------------------------------
 
-def _keyword_pattern(kw: str) -> re.Pattern:
-    """Whole-word match (plural allowed). Short all-caps acronyms (ITER, MHD,
-    LLM) are case-sensitive so they don't match "iteration" or "mhd"-like words."""
-    flags = 0 if (kw.isupper() and len(kw) <= 6) else re.IGNORECASE
-    return re.compile(r"(?<![A-Za-z0-9])" + re.escape(kw) + r"s?(?![A-Za-z0-9])", flags)
-
-
 def score_item(item: dict, patterns: list) -> int:
     """Title matches count double."""
     title, abstract = item["title"], item["abstract"]
@@ -426,10 +406,10 @@ def fetch_all_papers(base_dir: str, fresh: bool = False) -> dict:
         entry["core_topics"].update(core)
 
     entries = list(merged.values())
-    words = [_title_words(e["item"]["title"]) for e in entries]
+    words = [title_words(e["item"]["title"]) for e in entries]
     kept = []
     for i, entry in enumerate(entries):
-        twin = next((k for k in kept if _same_work(words[i], words[k])), None)
+        twin = next((k for k in kept if same_work(words[i], words[k])), None)
         if twin is None:
             kept.append(i)
             continue
@@ -443,8 +423,8 @@ def fetch_all_papers(base_dir: str, fresh: bool = False) -> dict:
     result = {}
     for topic in topics:
         tid = topic["id"]
-        patterns = [_keyword_pattern(kw) for kw in topic["keywords"]]
-        required = [[_keyword_pattern(kw) for kw in group] for group in topic.get("require", [])]
+        patterns = [keyword_pattern(kw) for kw in topic["keywords"]]
+        required = [[keyword_pattern(kw) for kw in group] for group in topic.get("require", [])]
         scored = []
         for entry in merged.values():
             if tid not in entry["allowed"] or not meets_requirements(entry["item"], required):

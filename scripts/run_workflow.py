@@ -3,6 +3,7 @@ run_workflow.py — Main orchestrator for the news collector pipeline.
 
 Run manually:
     python3 scripts/run_workflow.py
+    python3 scripts/run_workflow.py --force         # redo topics that already have a report today
     python3 scripts/run_workflow.py --weekly-only   # just the weekly summary + its digest
 
 Or on a schedule via scripts/run_cron.sh (see README "Scheduling").
@@ -35,7 +36,7 @@ def _load_dotenv(base_dir: str) -> None:
 _load_dotenv(BASE_DIR)
 
 from fetch_news import fetch_all
-from analyze_news import analyze_topic, load_questions, load_standing_questions
+from analyze_news import analyze_topic, load_questions, load_standing_questions, previous_context
 from weekly_summary import generate_weekly
 
 
@@ -72,7 +73,8 @@ def run_weekly(settings: dict, topics: list[dict], date_str: str) -> None:
             try:
                 from notify import build_weekly_digest, send_telegram
                 weekly_digest = build_weekly_digest(date_str, weekly_reports)
-                send_telegram(weekly_digest, BASE_DIR, channel="news")
+                send_telegram(weekly_digest, BASE_DIR, html_mode=True, preview=False,
+                              channel="news")
                 print("  Weekly Telegram digest sent.")
             except Exception as e:
                 print(f"  WARNING: weekly Telegram digest failed: {e}")
@@ -105,6 +107,19 @@ def main():
     questions_path = os.path.join(BASE_DIR, "questions.md")
     default_questions_path = os.path.join(BASE_DIR, "config", "default_questions.md")
 
+    date_str = datetime.now().strftime("%B %d, %Y")
+    date_tag = datetime.now().strftime("%Y%m%d")
+    force = "--force" in sys.argv
+
+    def report_path(topic: dict) -> str:
+        return os.path.join(output_dir, f"{topic['id']}_{date_tag}.md")
+
+    # A retry slot redoes only the topics that failed, so nothing is sent twice.
+    pending = [t for t in topics if force or not os.path.exists(report_path(t))]
+    if not pending:
+        print("All topics already have today's report (use --force to redo them).")
+        return
+
     # 1. Fetch news
     print("Step 1: Fetching news from RSS feeds …")
     articles_by_topic = fetch_all(BASE_DIR)
@@ -119,11 +134,9 @@ def main():
 
     # 3. Analyze each topic and write daily MD
     print("Step 2: Analyzing topics with Claude …")
-    date_str = datetime.now().strftime("%B %d, %Y")
-    date_tag = datetime.now().strftime("%Y%m%d")
-
     reports = []
-    for topic in topics:
+    written_urls = []
+    for topic in pending:
         tid = topic["id"]
         articles = articles_by_topic.get(tid, [])
         standing_questions = load_standing_questions(default_questions_path, tid)
@@ -142,6 +155,7 @@ def main():
                     user_questions=user_questions,
                     settings=settings,
                     date_str=date_str,
+                    previous=previous_context(output_dir, tid, date_tag),
                 )
                 break
             except Exception as e:
@@ -156,37 +170,38 @@ def main():
         if md_content is None:
             continue
 
-        out_path = os.path.join(output_dir, f"{tid}_{date_tag}.md")
+        out_path = report_path(topic)
         with open(out_path, "w") as f:
             f.write(md_content)
         print(f"  Written: {out_path}")
         reports.append((topic["name"], len(articles), md_content))
+        written_urls += [art["link"] for art in articles if art.get("link")]
 
     # Step 2a. Mark processed URLs as seen so the alert poller skips them.
     try:
         from alert_news import mark_urls_seen
-        processed_urls = [
-            art["link"]
-            for arts in articles_by_topic.values()
-            for art in arts
-            if art.get("link")
-        ]
-        mark_urls_seen(processed_urls, settings)
+        mark_urls_seen(written_urls, settings)
     except Exception as e:
         print(f"  WARNING: could not update seen-state: {e}")
 
     # Step 2b. Send Telegram digest
     print("\nStep 2b: Sending Telegram digest …")
     try:
-        from notify import build_digest, send_telegram
-        digest = build_digest(date_str, reports)
-        send_telegram(digest, BASE_DIR, channel="news")
-        print("  Telegram notification sent.")
+        if reports:
+            from notify import build_digest, send_telegram
+            send_telegram(build_digest(date_str, reports), BASE_DIR, html_mode=True,
+                          preview=False, channel="news")
+            print("  Telegram notification sent.")
+        else:
+            print("  No report was written; nothing to send.")
     except Exception as e:
         print(f"  WARNING: Telegram notification failed: {e}")
 
-    # 4. Clear one-off questions
-    if user_questions:
+    # 4. Clear one-off questions, once every topic has answered them
+    failed = [t["name"] for t in topics if not os.path.exists(report_path(t))]
+    if user_questions and failed:
+        print(f"\nStep 3: Keeping questions.md for the retry of: {', '.join(failed)}")
+    elif user_questions:
         print("\nStep 3: Clearing answered questions …")
         clear_questions(questions_path)
         print("  questions.md reset to empty template.")
@@ -194,7 +209,11 @@ def main():
         print("\nStep 3: No questions to clear.")
 
     # 5. Weekly summary (Fridays only)
-    if is_friday():
+    weekly_path = os.path.join(BASE_DIR, settings["output_dir"], "weekly",
+                               f"weekly_summary_{date_tag}.md")
+    if is_friday() and os.path.exists(weekly_path) and not force:
+        print("\nStep 4: This week's summary is already done.")
+    elif is_friday():
         print("\nStep 4: Today is Friday — generating weekly summary …")
         run_weekly(settings, topics, date_str)
     else:

@@ -13,6 +13,8 @@ from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
 from bs4 import BeautifulSoup
 
+from textmatch import keyword_pattern, same_work, strip_outlet, title_words
+
 
 def load_config(base_dir: str):
     with open(f"{base_dir}/config/providers.json") as f:
@@ -45,9 +47,33 @@ def parse_published(entry):
 
 
 def score_article(entry_text: str, keywords: list[str]) -> int:
-    """Return number of keyword matches in the text (case-insensitive)."""
-    text_lower = entry_text.lower()
-    return sum(1 for kw in keywords if kw.lower() in text_lower)
+    """Number of keywords found in the text as whole words."""
+    return sum(1 for kw in keywords if keyword_pattern(kw).search(entry_text))
+
+
+def rank_articles(articles: list[dict], topic: dict, limit: int) -> list[dict]:
+    """The daily report's articles for a topic, best first: a keyword in the title
+    counts 2 and one only in the summary 1, ties go to the newest (undated last),
+    and near-identical titles (one wire story in several outlets) are kept once."""
+    scored = []
+    for art in articles:
+        in_title = score_article(art["title"], topic["keywords"])
+        anywhere = score_article(f"{art['title']} {art['summary']}", topic["keywords"])
+        if anywhere:
+            published = "" if art["published"] == "unknown" else art["published"]
+            scored.append((in_title + anywhere, published, art))
+    scored.sort(key=lambda s: s[:2], reverse=True)
+
+    kept, kept_words = [], []
+    for score, _, art in scored:
+        words = title_words(strip_outlet(art["title"]))
+        if any(same_work(words, k) for k in kept_words):
+            continue
+        kept.append({**art, "score": score})
+        kept_words.append(words)
+        if len(kept) == limit:
+            break
+    return kept
 
 
 def clean_html(raw: str) -> str:
@@ -61,16 +87,15 @@ def clean_html(raw: str) -> str:
 
 def fetch_all(base_dir: str):
     """
-    Fetch articles from all RSS providers, score against each topic,
-    and return top-N articles per topic.
+    Fetch articles from all RSS providers and return the top-N per topic
+    (see rank_articles).
     """
     providers, topics, settings = load_config(base_dir)
     hours_lookback = settings.get("hours_lookback", 24)
     max_articles = settings.get("max_articles_per_topic", 20)
     cutoff = datetime.now(timezone.utc) - timedelta(hours=hours_lookback)
 
-    # Accumulate scored articles per topic
-    topic_articles = {t["id"]: [] for t in topics}
+    articles = []
     seen_urls = set()
 
     headers = {
@@ -106,38 +131,23 @@ def fetch_all(base_dir: str):
             summary = clean_html(
                 getattr(entry, "summary", "") or getattr(entry, "description", "")
             )
-            entry_text = f"{title} {summary}"
+            articles.append(
+                {
+                    "title": title,
+                    "summary": summary[:800],  # truncate for prompt size
+                    "link": link,
+                    "source": name,
+                    "published": published.strftime("%Y-%m-%d %H:%M UTC")
+                    if published
+                    else "unknown",
+                }
+            )
+            seen_urls.add(link)
 
-            for topic in topics:
-                score = score_article(entry_text, topic["keywords"])
-                if score == 0:
-                    continue
-                topic_articles[topic["id"]].append(
-                    {
-                        "title": title,
-                        "summary": summary[:800],  # truncate for prompt size
-                        "link": link,
-                        "source": name,
-                        "published": published.strftime("%Y-%m-%d %H:%M UTC")
-                        if published
-                        else "unknown",
-                        "score": score,
-                    }
-                )
-                seen_urls.add(link)
-
-    # Sort by score desc, deduplicate by URL per topic, take top N
     result = {}
     for topic in topics:
-        tid = topic["id"]
-        seen = set()
-        deduped = []
-        for art in sorted(topic_articles[tid], key=lambda a: a["score"], reverse=True):
-            if art["link"] not in seen:
-                seen.add(art["link"])
-                deduped.append(art)
-        result[tid] = deduped[:max_articles]
-        print(f"  Topic '{topic['name']}': {len(result[tid])} articles found")
+        result[topic["id"]] = rank_articles(articles, topic, max_articles)
+        print(f"  Topic '{topic['name']}': {len(result[topic['id']])} articles found")
 
     return result
 

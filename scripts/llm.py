@@ -8,6 +8,7 @@ Anthropic-compatible endpoint), so only key, base_url and model names differ.
 
 import anthropic
 import os
+import time
 from dataclasses import dataclass, field
 
 
@@ -72,26 +73,39 @@ def get_llm(settings: dict, task: str = None) -> LLM:
     )
 
 
-def create(llm: LLM, prompt: str, translation: bool = False) -> str:
+def create(llm: LLM, prompt: str, translation: bool = False, deadline: float = None) -> str:
     """Send one single-turn request and return its text.
 
     Streams so large max_tokens values don't hit the SDK's non-streaming limit
-    or HTTP timeouts.
+    or HTTP timeouts. deadline (seconds) is for calls that must not hold up their
+    caller: no retries, and TimeoutError once it has passed.
     """
-    with llm.client.messages.stream(
+    client = llm.client
+    if deadline:
+        client = client.with_options(timeout=deadline, max_retries=0)
+        give_up = time.monotonic() + deadline
+    with client.messages.stream(
         model=llm.translation_model if translation else llm.model,
         max_tokens=llm.translation_max_tokens if translation else llm.max_tokens,
         messages=[{"role": "user", "content": prompt}],
         **(llm.translation_extra if translation else llm.extra),
     ) as stream:
+        if deadline:
+            for _ in stream:
+                if time.monotonic() > give_up:
+                    raise TimeoutError(f"no complete reply within {deadline:.0f}s")
         message = stream.get_final_message()
+    usage = message.usage
+    print(f"  LLM tokens: {usage.input_tokens + (usage.cache_read_input_tokens or 0)} in "
+          f"({usage.cache_read_input_tokens or 0} cached), {usage.output_tokens} out")
     return response_text(message)
 
 
 def response_text(message) -> str:
     """Join the text blocks of a response, skipping thinking blocks.
 
-    Raises if there is no text, so callers retry instead of writing an empty report.
+    Raises if there is no text or the reply was cut off (refusal, no stop reason), so
+    callers retry instead of writing an empty or cut-off report.
     """
     text = "".join(b.text for b in message.content if b.type == "text")
     if not text.strip():
@@ -99,6 +113,13 @@ def response_text(message) -> str:
             f"LLM returned no text (stop_reason={message.stop_reason}, "
             f"output_tokens={message.usage.output_tokens})"
         )
+    # DeepSeek sometimes stops mid-report with "refusal"; the half report used to be
+    # saved (2026-11-11 and 2026-12-22, US-China). A retry normally goes through.
+    if message.stop_reason in (None, "refusal"):
+        raise RuntimeError(f"LLM reply cut off after {message.usage.output_tokens} tokens "
+                           f"(stop_reason={message.stop_reason})")
+    if message.stop_reason not in ("end_turn", "stop_sequence", "max_tokens"):
+        print(f"  WARNING: unusual stop reason {message.stop_reason!r}")
     if message.stop_reason == "max_tokens":
         print(f"  WARNING: response truncated at max_tokens ({message.usage.output_tokens} tokens)")
     return text

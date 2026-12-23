@@ -47,9 +47,10 @@
   },
   "rednote": {
     "enabled": true,
+    "every_hours": 2,
     "url": "https://www.rednote.com/explore",
     "screen_per_run": 30,
-    "notes_per_run": 10,
+    "notes_per_run": 4,
     "profile_dir": "~/.news_collector/rednote_profile",
     "state_path": "output/state/rednote_seen.json",
     "seen_ttl_days": 7,

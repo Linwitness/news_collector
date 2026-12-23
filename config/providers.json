@@ -8,7 +8,7 @@
   { "name": "Foreign Policy", "rss": "https://foreignpolicy.com/feed/" },
   { "name": "Iran (Google News)", "rss": "https://news.google.com/rss/search?q=Iran+when:1d&hl=en-US&gl=US&ceid=US:en" },
   { "name": "Al-Monitor", "rss": "https://www.al-monitor.com/rss" },
-  { "name": "Times of Israel", "rss": "https://www.timesofisrael.com/feed/" },
+  { "name": "Times of Israel (Google News)", "rss": "https://news.google.com/rss/search?q=site:timesofisrael.com+when:24h&ceid=US:en&hl=en-US&gl=US" },
   { "name": "US-China (Google News)", "rss": "https://news.google.com/rss/search?q=%22US-China%22+OR+%22Taiwan%22+when:1d&hl=en-US&gl=US&ceid=US:en" },
   { "name": "SCMP China", "rss": "https://www.scmp.com/rss/4/feed" },
   { "name": "The Diplomat", "rss": "https://thediplomat.com/feed/" },

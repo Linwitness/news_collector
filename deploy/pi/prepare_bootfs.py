@@ -18,7 +18,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOSTNAME = "newspi"
 USER = "lin"
-TIMEZONE = "America/Los_Angeles"
+TIMEZONE = "America/New_York"
 SSH_KEY = os.path.expanduser("~/.ssh/id_rsa.pub")
 
 

@@ -11,6 +11,7 @@ import glob
 import time
 from datetime import datetime
 
+from links import LinkRefs
 from llm import LLM, create, get_llm
 
 
@@ -95,6 +96,8 @@ Today is {date_str} (Friday). Topic: **{topic['name']}**
 
 ---
 
+Cite sources with markdown links whose targets are the short refs used in the reports above, for example [Reuters](ref:12): copy the ref exactly, one per link, and never write any other URL.
+
 Produce a comprehensive weekly synthesis in the following EXACT markdown format (English only):
 
 ---
@@ -128,8 +131,9 @@ Produce a comprehensive weekly synthesis in the following EXACT markdown format 
 def _translate_to_chinese(llm: LLM, english_report: str) -> str:
     """Translate an English weekly report to Chinese using the provider's translation model."""
     prompt = f"""Translate the following English news report into Chinese.
-Keep all markdown formatting, section structure, and source URLs intact.
-Translate section headers too. Keep URL hrefs as-is but translate anchor text.
+Keep all markdown formatting and the section structure intact.
+Translate section headers too. Keep link targets such as (ref:12) exactly as they are, but translate anchor text.
+Leave no English words in the Chinese sentences, apart from names and tickers that are normally written in English.
 
 ---
 
@@ -180,8 +184,9 @@ def generate_weekly(base_dir: str, topics: list[dict], settings: dict) -> list[t
             print(f"    No daily files found for {topic['id']} — skipping.")
             continue
 
-        daily_contents = [(f, english_part(read_file(f))) for f in daily_files]
-        last_weekly = get_last_weekly(weekly_dir, topic["name"])
+        refs = LinkRefs()
+        daily_contents = [(f, refs.shorten(english_part(read_file(f)))) for f in daily_files]
+        last_weekly = refs.shorten(get_last_weekly(weekly_dir, topic["name"]))
 
         prompt = build_weekly_prompt(topic, daily_contents, last_weekly, date_str)
 
@@ -204,7 +209,7 @@ def generate_weekly(base_dir: str, topics: list[dict], settings: dict) -> list[t
                           f"after {max_attempts} attempts: {e} — skipping this topic")
         if result is None:
             continue
-        english_report, chinese_report = result
+        english_report, chinese_report = (refs.expand(r) for r in result)
 
         combined_sections.append(english_report + "\n\n---\n---\n\n" + chinese_report)
         weekly_reports.append((topic["name"], english_report, chinese_report))

@@ -129,7 +129,8 @@ def main():
     print("\nStep 4: Sending Telegram digest …")
     try:
         from notify import build_papers_digest, send_telegram
-        send_telegram(build_papers_digest(date_str, reports), BASE_DIR, channel="papers")
+        send_telegram(build_papers_digest(date_str, reports), BASE_DIR, html_mode=True,
+                      preview=False, channel="papers")
         print("  Telegram notification sent.")
     except Exception as e:
         print(f"  WARNING: Telegram notification failed: {e}")

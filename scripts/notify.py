@@ -24,29 +24,54 @@ def _get_chinese_section(md_content: str) -> str:
 
 def build_digest(date_str: str, topic_reports: list[tuple]) -> str:
     """
-    Build a detailed plain-text digest in Chinese with top stories per topic.
+    Build the Chinese daily digest as Telegram HTML (send with html_mode=True): per
+    topic, what changed since yesterday, the top stories (each title links to its
+    article) and the first prediction.
+
+    The sections are located by their names in the English half and read at the same
+    position in the Chinese one; analyze_news.check_translation guarantees that both
+    halves have the same sections and stories.
 
     Args:
         date_str: Human-readable date, e.g. "March 15, 2026"
         topic_reports: List of (topic_name, article_count, md_content) tuples
-
-    Returns:
-        Formatted digest string.
     """
-    lines = [f"\U0001f4f0 每日新闻摘要 · {date_str}", ""]
+    lines = [f"\U0001f4f0 每日新闻摘要 · {html.escape(date_str)}", ""]
 
     for topic_name, article_count, md_content in topic_reports:
         chinese = _get_chinese_section(md_content)
-        stories = _extract_top_stories(chinese, n=3)
-        trend = _extract_trend(chinese)
+        en_sections = _split_h2_sections(md_content[: len(md_content) - len(chinese)])
+        zh_sections = _split_h2_sections(chinese)
 
-        lines.append(f"【{topic_name}】({article_count} 篇)")
-        for i, (title, summary) in enumerate(stories, 1):
+        def section(name):
+            """(English body, Chinese body) of a section, "" when missing."""
+            for (header, body), (_, zh_body) in zip(en_sections, zh_sections):
+                if header.startswith(name):
+                    return body, zh_body
+            return "", ""
+
+        lines.append(f"<b>【{html.escape(topic_name)}】</b>({article_count} 篇)")
+
+        changes = [ln.strip() for ln in section("What Changed")[1].splitlines()
+                   if re.match(r"\s*[-*•]\s", ln)]
+        if changes:
+            lines.append("🆕 今日变化")
+            lines += ["- " + _md_to_html(re.sub(r"^[-*•]\s+", "", ln)) for ln in changes[:4]]
+
+        en_news, zh_news = section("Top News")
+        urls = [link.group(2) if link else "" for link in
+                (_MD_LINK.search(block) for block in re.split(r"(?m)^###\s+", en_news)[1:])]
+        for i, (title, summary) in enumerate(_top_stories(zh_news, n=5), 1):
+            title = html.escape(title)
+            if i <= len(urls) and urls[i - 1]:
+                title = f'<a href="{html.escape(urls[i - 1])}">{title}</a>'
             lines.append(f"{i}. {title}")
             if summary:
-                lines.append(f"   {summary}")
+                lines.append(f"   {html.escape(summary)}")
+
+        trend = _first_prediction(section("Trend Prediction")[1])
         if trend:
-            lines.append(f"📈 展望: {trend}")
+            lines.append(f"📈 展望: {html.escape(trend)}")
         lines.append("")
 
     return "\n".join(lines).strip()
@@ -76,7 +101,8 @@ def _trim_lines(text: str, max_lines: int) -> str:
 
 def build_weekly_digest(date_str: str, weekly_reports: list[tuple]) -> str:
     """
-    Build a concise Chinese weekly digest for Telegram.
+    Build a concise Chinese weekly digest for Telegram, as Telegram HTML: each
+    source link is hidden under its name (send with html_mode=True).
 
     For each topic we surface three sections by H2 *position* (robust to how the
     translator renders the header text). The weekly template emits H2 sections in
@@ -94,29 +120,19 @@ def build_weekly_digest(date_str: str, weekly_reports: list[tuple]) -> str:
     Returns:
         Formatted digest string.
     """
-    lines = [f"\U0001f4c5 每周新闻综述 · {date_str}", ""]
+    lines = [f"\U0001f4c5 每周新闻综述 · {html.escape(date_str)}", ""]
 
     for topic_name, _english, chinese in weekly_reports:
         sections = _split_h2_sections(chinese)
-        lines.append(f"【{topic_name}】")
+        lines.append(f"<b>【{html.escape(topic_name)}】</b>")
 
-        # 0: Key Events — top few lines only
-        if len(sections) > 0:
-            header, body = sections[0]
-            lines.append(f"■ {header}")
-            lines.append(_trim_lines(body, 5))
-
-        # 1: Comparison to last week
-        if len(sections) > 1:
-            header, body = sections[1]
-            lines.append(f"■ {header}")
-            lines.append(_trim_lines(body, 4))
-
-        # 3: Updated trend predictions
-        if len(sections) > 3:
-            header, body = sections[3]
-            lines.append(f"■ {header}")
-            lines.append(_trim_lines(body, 5))
+        # (section position, lines kept): 0 Key Events, 1 Comparison to last week,
+        # 3 Updated trend predictions.
+        for pos, max_lines in ((0, 5), (1, 4), (3, 5)):
+            if len(sections) > pos:
+                header, body = sections[pos]
+                lines.append(f"■ {html.escape(header)}")
+                lines.append(_md_to_html(_trim_lines(body, max_lines)))
 
         lines.append("")
 
@@ -124,6 +140,34 @@ def build_weekly_digest(date_str: str, weekly_reports: list[tuple]) -> str:
 
 
 _MD_LINK = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
+_HTML_MD_LINK = re.compile(r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)")
+_HTML_BOLD = re.compile(r"\*\*(.+?)\*\*")  # may hold an italic: **就业*流失*：…**
+# No word-boundary check: \w matches Chinese characters, and *x* works mid-word in markdown.
+_HTML_ITALIC = re.compile(r"(?<!\*)\*(?![\s*])([^*\n]+?)(?<![\s*])\*(?!\*)")
+_HTML_TAG = re.compile(r"<(/?)([abi])\b[^>]*>")
+
+
+def _tags_balanced(line: str) -> bool:
+    stack = []
+    for m in _HTML_TAG.finditer(line):
+        if not m.group(1):
+            stack.append(m.group(2))
+        elif not stack or stack.pop() != m.group(2):
+            return False
+    return not stack
+
+
+def _md_to_html(text: str) -> str:
+    """Report markdown to Telegram HTML: [text](url) becomes a link hidden under its
+    text, **x** bold and *x* italic. Everything else is escaped. Pairs are matched
+    within a line; a line whose bold/italic would cross a link keeps only its links,
+    so Telegram never gets unbalanced tags."""
+    out = []
+    for line in html.escape(text).split("\n"):  # escape also makes & in URLs &amp;
+        linked = _HTML_MD_LINK.sub(r'<a href="\2">\1</a>', line)
+        styled = _HTML_ITALIC.sub(r"<i>\1</i>", _HTML_BOLD.sub(r"<b>\1</b>", linked))
+        out.append(styled if _tags_balanced(styled) else linked)
+    return "\n".join(out)
 
 
 def _plain(text: str) -> str:
@@ -175,10 +219,10 @@ def _highlight_items(body: str) -> list[tuple[str, str, str]]:
 
 def build_papers_digest(date_str: str, paper_reports: list[tuple]) -> str:
     """
-    Build the Chinese Telegram digest of a paper report (Mon/Wed/Sat): for each
-    topic, the summary of every Highlights paper with its link right after it,
-    then the gaps & implications. Those are capped so the paper summaries make up
-    at least 3/4 of the text.
+    Build the Chinese Telegram digest of a paper report (Mon/Wed/Sat), as Telegram
+    HTML (send with html_mode=True): for each topic, every Highlights paper's title,
+    which is the link to the paper, and its summary, then the gaps & implications.
+    Those are capped so the paper summaries make up at least 3/4 of the text.
 
     The paper template emits H2 sections in a fixed order (found by position,
     so translated headers don't matter):
@@ -188,7 +232,7 @@ def build_papers_digest(date_str: str, paper_reports: list[tuple]) -> str:
     Args:
         paper_reports: List of (topic_name, item_count, english_report, chinese_report).
     """
-    lines = [f"\U0001f4da 论文速递 · {date_str}", ""]
+    lines = [f"\U0001f4da 论文速递 · {html.escape(date_str)}", ""]
 
     for topic_name, count, english, chinese in paper_reports:
         sections = _split_h2_sections(chinese)
@@ -201,13 +245,12 @@ def build_papers_digest(date_str: str, paper_reports: list[tuple]) -> str:
             # The English report's links are the checked ones (fix_links).
             items = [(t, s, en[2]) for (t, s, _), en in zip(items, en_items)]
 
-        lines.append(f"【{topic_name}】({count} 篇)")
+        lines.append(f"<b>【{html.escape(topic_name)}】({count} 篇)</b>")
         summary_chars = 0
         for i, (title, summary, url) in enumerate(items, 1):
-            lines.append(f"{i}. {title}")
+            lines.append(f'{i}. <a href="{html.escape(url)}">{html.escape(title)}</a>')
             if summary:
-                lines.append(summary)
-            lines.append(f"🔗 {url}")
+                lines.append(html.escape(summary))
             lines.append("")
             summary_chars += len(title) + len(summary)
 
@@ -225,93 +268,49 @@ def build_papers_digest(date_str: str, paper_reports: list[tuple]) -> str:
                     if kept and sum(map(len, kept)) + len(sentence) > share:
                         break
                     kept.append(sentence)
-                lines.append(f"🧩 {label or header}")
-                lines += [f"- {k}" for k in kept]
+                lines.append(f"🧩 {html.escape(label or header)}")
+                lines += [f"- {html.escape(k)}" for k in kept]
 
         lines.append("")
 
     return "\n".join(lines).strip()
 
 
-def _extract_top_stories(md_content: str, n: int = 3) -> list[tuple[str, str]]:
-    """Extract top N stories (title, first-sentence summary) from the Top News section."""
-    match = re.search(
-        r"##\s+(?:Top News|头条新闻|最新新闻)\b.*?\n(.*?)(?=\n##[^#]|\Z)",
-        md_content, re.DOTALL | re.IGNORECASE,
-    )
-    if not match:
-        return []
-
-    section = match.group(1)
+def _top_stories(body: str, n: int) -> list[tuple[str, str]]:
+    """(title, first sentence) of the first n `### N. Title` stories, as plain text."""
     stories = []
-
-    # Split by ### headers: "### 1. Title", "### 2. Title", etc.
-    parts = re.split(r"^\s*###\s+\d+\.\s+", section, flags=re.MULTILINE)
-    # First element is text before ### 1, skip it
-    for part in parts[1: n + 1]:
-        lines = part.strip().splitlines()
-        if not lines:
-            continue
-        title = lines[0].strip()
-        # Get first non-empty body line as summary, strip markdown
-        summary = ""
-        for line in lines[1:]:
-            line = line.strip()
-            if not line or line.startswith("**来源") or line.startswith("**Source"):
-                continue
-            # Strip markdown links: [text](url) -> text
-            line = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", line)
-            # Truncate to ~100 chars at sentence boundary
-            sent = re.search(r"[。.!?！？]", line)
-            if sent:
-                summary = line[: sent.end()]
-            else:
-                summary = line[:100]
-            break
-        stories.append((title, summary))
-
+    for block in re.split(r"(?m)^###\s+", body)[1: n + 1]:
+        title, *rest = block.strip().splitlines()
+        # The body's first line; the source line starts with a bold label (**来源：**).
+        text = next((ln.strip() for ln in rest
+                     if ln.strip() and not re.match(r"\*\*(来源|Source)", ln.strip())), "")
+        stories.append((_plain(re.sub(r"^\d+[.、]\s*", "", title)), _first_sentence(_plain(text))))
     return stories
 
 
-def _extract_trend(md_content: str) -> str:
-    """Extract the first prediction bullet from the ## Trend Prediction section."""
-    match = re.search(r"##\s+(?:Trend Prediction|趋势预测)\b.*?\n(.*?)(?=\n##[^#]|\Z)", md_content, re.DOTALL | re.IGNORECASE)
-    if not match:
-        return ""
-    section = match.group(1).strip()
-
-    for line in section.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        # Skip subheader lines like "**Short-Term (Next 7–14 Days):**"
-        if re.match(r"^\*\*[^*]+\*\*:?\s*$", line):
-            continue
-        # Strip leading list markers
-        line = re.sub(r"^[-*•]\s*", "", line)
-        # Strip emoji
-        line = re.sub(r"[\U0001F000-\U0001FFFF\U00002600-\U000027BF\U0001FA00-\U0001FA9F]", "", line).strip()
-        # Strip bold markers
-        line = re.sub(r"\*\*(.+?)\*\*", r"\1", line)
-        if not line:
-            continue
-        # Return up to first sentence boundary
-        sentence_end = re.search(r"[.!?]", line)
-        if sentence_end:
-            return line[: sentence_end.end()].strip()
-        return line[:120].strip()
-
+def _first_prediction(body: str) -> str:
+    """The first sentence of the first bullet of the Trend Prediction section."""
+    for _, bullets in _bullet_groups(body):
+        return _first_sentence(re.sub(r"^[^\w(（\"“]+", "", bullets[0]))
     return ""
 
 
-def _chunk_message(text: str, limit: int = 4000) -> list[str]:
+def _visible_len(text: str) -> int:
+    """Length of a Telegram-HTML message as Telegram counts it: after parsing, so
+    tags and hidden link URLs don't count."""
+    return len(html.unescape(re.sub(r"<[^>]+>", "", text)))
+
+
+def _chunk_message(text: str, limit: int = 4000, measure=len) -> list[str]:
     """
-    Split `text` into chunks no larger than `limit` characters.
+    Split `text` into chunks no larger than `limit` characters, as counted by
+    `measure` (`_visible_len` for HTML messages).
 
     Prefers blank-line (topic) boundaries, then single newlines, and falls back
-    to a hard slice for any single line longer than the limit.
+    to a hard slice for any single line longer than the limit. Links and bold
+    never span lines, so only that hard slice could cut an HTML tag.
     """
-    if len(text) <= limit:
+    if measure(text) <= limit:
         return [text] if text else [""]
 
     chunks: list[str] = []
@@ -327,19 +326,20 @@ def _chunk_message(text: str, limit: int = 4000) -> list[str]:
 
     for block in blocks:
         # If a single block is still too big, split it by lines / hard slice.
-        if len(block) > limit:
+        if measure(block) > limit:
             flush()
             line_buf = ""
             for line in block.split("\n"):
-                # Hard-slice an over-long line.
-                while len(line) > limit:
+                # Hard-slice an over-long line (by raw length, which is never less
+                # than the measured one).
+                while measure(line) > limit:
                     if line_buf:
                         chunks.append(line_buf.rstrip())
                         line_buf = ""
                     chunks.append(line[:limit])
                     line = line[limit:]
                 candidate = line if not line_buf else line_buf + "\n" + line
-                if len(candidate) > limit:
+                if measure(candidate) > limit:
                     chunks.append(line_buf.rstrip())
                     line_buf = line
                 else:
@@ -349,7 +349,7 @@ def _chunk_message(text: str, limit: int = 4000) -> list[str]:
             continue
 
         candidate = block if not current else current + "\n\n" + block
-        if len(candidate) > limit:
+        if measure(candidate) > limit:
             flush()
             current = block
         else:
@@ -435,7 +435,7 @@ def _bot_cannot_reach(e: urllib.error.HTTPError) -> bool:
 
 def _send_chunks(message: str, token: str, chat_id: str, html_mode: bool, preview: bool) -> None:
     url = f"https://api.telegram.org/bot{token}/sendMessage"
-    chunks = _chunk_message(message)
+    chunks = _chunk_message(message, measure=_visible_len if html_mode else len)
     total = len(chunks)
 
     def post(fields: dict, idx: int) -> None:
@@ -464,14 +464,18 @@ def _send_chunks(message: str, token: str, chat_id: str, html_mode: bool, previe
             if e.code != 400 or _bot_cannot_reach(e):
                 raise
             print(f"  WARNING: Telegram rejected HTML (chunk {idx}/{total}); resending as plain text")
-            post({"text": _html_to_plain(text)}, idx)
+            # Plain text shows the URLs again, so it can be longer than the HTML chunk.
+            for part in _chunk_message(_html_to_plain(text)):
+                post({"text": part}, idx)
 
 
 if __name__ == "__main__":
+    # python3 scripts/notify.py --send TEXT : one message through the main bot (sync_reports.sh).
     # python3 scripts/notify.py --test : one line through each bot, no fallback, so a broken bot shows.
     import sys
-    if sys.argv[1:] != ["--test"]:
-        sys.exit("usage: python3 scripts/notify.py --test")
+    sending = len(sys.argv) == 3 and sys.argv[1] == "--send"
+    if not sending and sys.argv[1:] != ["--test"]:
+        sys.exit("usage: python3 scripts/notify.py --test | --send TEXT")
     env_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
     if os.path.exists(env_path):  # same rules as run_workflow._load_dotenv
         with open(env_path) as f:
@@ -479,6 +483,9 @@ if __name__ == "__main__":
                 key, sep, val = line.strip().partition("=")
                 if sep and key and not key.startswith("#"):
                     os.environ.setdefault(key.strip(), val.strip())
+    if sending:
+        send_telegram(sys.argv[2])
+        sys.exit(0)
     failed = 0
     for channel, label in TELEGRAM_CHANNELS.items():
         own_key = f"TELEGRAM_BOT_TOKEN_{channel.upper()}" if channel else ""

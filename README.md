@@ -50,13 +50,13 @@ In `config/settings.json`, set `active_llm` to `"deepseek"` or `"anthropic"`. Ea
 ## Run Manually
 
 ```bash
-python3 scripts/run_workflow.py
+python3 scripts/run_workflow.py           # topics without a report today; --force redoes all
 ```
 
 Output:
 - `output/daily/{topic_id}_{YYYYMMDD}.md` — one per topic per day
 - `output/weekly/weekly_summary_{YYYYMMDD}.md` — generated every Friday
-- Telegram (news bot): a daily digest after each run, plus a weekly digest on Fridays
+- Telegram (news bot): a daily digest after each run, plus a weekly digest on Fridays (its source links are hidden under the source names)
 
 ## Configure
 
@@ -75,7 +75,7 @@ Edit `config/topics.json`:
 {
   "id": "my_topic",
   "name": "My Topic Name",
-  "keywords": ["keyword1", "keyword2", "keyword3"]
+  "keywords": ["keyword1", "keyword2|its variant", "keyword3"]
 }
 ```
 
@@ -99,7 +99,7 @@ python3 scripts/fetch_papers.py          # fetch only: show candidates per topic
 - **Topics** — `config/paper_topics.json`: `name`, a `description` of the scope (used by the LLM), `keywords` (scoring), `min_score`, an `arxiv_query`, `queries` for OpenAlex/OSTI, and optional `require` groups (an item must match one keyword from each group).
 - **Sources** — `config/paper_sources.json`: arXiv, OpenAlex (most journals), OSTI (DOE reports), journal RSS feeds (Nuclear Fusion, PPCF, Fusion Eng. Des., Nucl. Mater. Energy, J. Nucl. Mater., Physics of Plasmas), and fusion news feeds limited to the development topic (`"topics"`, `"kind": "news"`). An RSS source can set `core_topics` (its papers count as on-topic even without keyword hits) and `openalex_issn` (fill missing abstracts from OpenAlex — ScienceDirect feeds carry titles only).
 - **Pipeline** — fetch the last `papers.lookback_days`, drop corrections/retractions, merge preprint/journal/dataset versions of a work, skip papers already reported or already rejected by a triage (`output/state/seen_papers.json`; with runs 2–3 days apart and a 7-day lookback, this keeps a rejected paper from being screened again), keyword-score, then: an LLM triage per topic (thinking on, to screen out pseudo-science) picks up to `papers.max_papers_per_topic`, each paper is kept in a single topic — one whose `milestones` description the triage matched it to (e.g. a record result goes to Fusion Energy Development and into its Highlights), else its best-scoring topic — and a report call writes `papers.highlights_per_topic` Highlights (4–6 sentences each: method, key numbers, limitations, why it matters), a Paper Digest of every other selected paper, Research Trends & Analysis, and Gaps & Implications. Each report stands alone: it doesn't see the previous one. Links are checked against the fetched items; anything else is removed. A topic's optional `report_guidance` is passed to the report prompt.
-- **Output** — `output/papers/papers_{YYYYMMDD}.md` (English + Chinese per topic) and a Chinese Telegram digest from the papers bot: per topic, the summary of each Highlights paper with its link right after it, then the first sentence of a few gaps and implications (trimmed so the summaries are at least ¾ of the text).
+- **Output** — `output/papers/papers_{YYYYMMDD}.md` (English + Chinese per topic) and a Chinese Telegram digest from the papers bot: per topic, each Highlights paper's title (the title is the link to the paper) and its summary, then the first sentence of a few gaps and implications (trimmed so the summaries are at least ¾ of the text).
 
 ### Planned improvements
 
@@ -117,7 +117,8 @@ python3 scripts/rednote_digest.py --dry-run          # rednote part alone: print
 ```
 
 - **Login** — rednote's web login is QR code or SMS only, so there's no password to configure. `--login` opens a visible browser; after you scan, the session is kept in a browser profile outside the repo (`rednote.profile_dir`, default `~/.news_collector/rednote_profile`). It lasts a few weeks. When it expires, or rednote shows a verification page, the job sends one Telegram warning per day asking you to run `--login` again. It never tries to solve a captcha.
-- **Each run** loads the home feed headless and screens up to `rednote.screen_per_run` (30) unseen notes by title in one LLM call. It opens only the promising ones (at most `rednote.notes_per_run`, 10), the way a user would. A second LLM call picks the significant ones (`rednote.significance`) and summarizes them from the note text only. Screened notes are tracked in `output/state/rednote_seen.json`. Set `rednote.enabled` to `false` to turn the rednote part off.
+- **Each run** (every `rednote.every_hours` hours, 2: the 06:00 poll, then 08:00 … 22:00) loads the home feed headless and screens up to `rednote.screen_per_run` (30) unseen notes by title in one LLM call. It opens only the promising ones (at most `rednote.notes_per_run`, 4), the way a user would. A second LLM call picks the significant ones (`rednote.significance`) and summarizes them from the note text only. Screened notes are tracked in `output/state/rednote_seen.json`. Set `rednote.enabled` to `false` to turn the rednote part off.
+- **Diagnostics** — when a note won't open, the run saves `logs/rednote_note_error.png` and logs the page's URL, title, state keys and the start of its text (`rednote note page (…)`), once per run. This was added on 2026-11-22: twice the session was logged out right after a note click landed on a page with no note data. On 2026-11-23 it showed why: the click was redirected to rednote's error page with code 300011 ("account abnormal"), its account risk control. That's why rednote now runs every 2 hours and opens at most 4 notes, instead of hourly and 10. If the home feed itself doesn't load, the screenshot is `logs/rednote_last_error.png`.
 - **Caveat** — automated access is against rednote's terms. The job is low-volume, but there is some risk of a verification prompt or an account restriction.
 
 ## Run on a Raspberry Pi
@@ -137,7 +138,7 @@ On first boot, `newspi-setup.service` runs `deploy/pi/setup.sh`, retrying every 
 - self-tests the LLM and feeds;
 - reports ✅ or ❌ to Telegram. The log is `/var/log/newspi-setup.log`, also copied to the card's boot partition.
 
-Then `ssh lin@newspi.local` (or `ssh lin@newspi` from anywhere once both machines are on Tailscale). Turn the Mac's jobs off (crontab line, `launchctl bootout` of the agents) so only one machine sends.
+Then `ssh lin@newspi.local` (or `ssh lin@newspi` from anywhere once both machines are on Tailscale). Turn the Mac's jobs off so only one machine sends: remove the crontab line, and run both `launchctl bootout gui/$(id -u)/<label>` and `launchctl disable gui/$(id -u)/<label>` for the agents (`bootout` alone is undone by a reboot).
 
 Run `pistatus` on the Pi (`ssh lin@newspi pistatus`) for a one-screen health check: temperature and throttling, fan, memory, disk, Tailscale, and the collector's last hourly, daily and paper runs.
 
@@ -145,7 +146,10 @@ Temperature history:
 - `pitemp` (or `pitemp 6h`, `pitemp 7d`) draws a text chart of the Pi's temperature. `deploy/pi/templog` samples it every 5 min from cron into `logs/temp.csv` and keeps 8 days.
 - Netdata (`http://newspi:19999`) is a browser dashboard of temperature, CPU, memory, disk and network. History is per-second for 14 days, per-minute for 3 months and hourly for 2 years. `deploy/pi/netdata.conf` lets only the Pi itself and Tailscale devices connect. On the sign-in page, choose "Skip and use the dashboard anonymously".
 
-To read the reports on the Mac, `scripts/sync_reports.sh` mirrors the Pi's `output/` into this checkout with rsync over SSH. It tries `newspi` (Tailscale) first, then `newspi.local`. A LaunchAgent runs it every 60 minutes, with the same plist layout as above, using `StartInterval` 3600 and `RunAtLoad`.
+To read the reports on the Mac, `scripts/sync_reports.sh` mirrors the Pi's `output/` into this checkout with rsync over SSH. It tries `newspi` (Tailscale) first, then `newspi.local`. A LaunchAgent runs it every 60 minutes, with the same plist layout as above, using `StartInterval` 3600 and `RunAtLoad`. It deletes nothing, and also:
+- sends the Pi any report that exists only on the Mac;
+- warns on Telegram after 3 failed syncs in a row, and again when the Pi is back (set `PYTHON_BIN` in the plist);
+- with `STANDBY=1` in the plist, writes today's reports on the Mac if they are still missing after the Pi's last slot (daily and weekly 21:05–23:30, papers Mon/Wed/Sat 16:00–23:30, in `PI_TZ`, default `America/New_York`). The Mac must be awake then. The hourly alerts have no standby.
 
 ## Ask a One-Off Question
 
@@ -158,8 +162,8 @@ Two wrapper scripts handle scheduling. Both locate the repo from their own path 
 - **`scripts/run_cron.sh`** — the daily pipeline. Idempotent: it skips if every topic already has a report for today (and, on Fridays, the weekly summary exists), fills in missing topics otherwise, and runs `run_workflow.py --weekly-only` when only Friday's weekly summary is missing — so re-runs never double-spend on API calls.
 
 Both `run_cron.sh` and `papers_cron.sh` first wait up to 30 minutes for the network (`scripts/wait_for_network.sh`; right after a wake it is often not up yet) and exit without API calls if it stays down. Inside a run, a topic that fails (e.g. a dropped connection) is retried 3 times and then skipped, keeping the others. Because the wrappers are idempotent, a second launchd slot later in the day is a cheap safety net: it only does work if the first run failed.
-- **`scripts/alert_cron.sh`** — near-real-time headline alerts pushed to Telegram (no LLM API calls), hourly 06:00–23:00. Each alert is one line, `🔔 【Topic】Headline · Source`, where the headline is a hyperlink and link previews are off. The 06:00 poll looks back `alert_overnight_lookback_hours` (8) to catch overnight news. Deduplicates via `output/state/seen_urls.json`.
-  When `rednote.enabled` is set, the same hourly message also carries the rednote news (see "rednote Digest"); `alert_news.py --no-rednote` skips it.
+- **`scripts/alert_cron.sh`** — near-real-time headline alerts pushed to Telegram, hourly 06:00–23:00. One small LLM call translates the headlines into Chinese and merges those about the same event, including events sent in the last 24 hours; if it fails, they are sent in English. Each alert is one line, `🔔 【Topic】Headline · Source +N` (N more articles on the event), where the headline is a hyperlink and link previews are off. The 06:00 poll looks back `alert_overnight_lookback_hours` (8) to catch overnight news. Deduplicates via `output/state/seen_urls.json`.
+  When `rednote.enabled` is set, the hourly message also carries the rednote news every `rednote.every_hours` hours (see "rednote Digest"); `alert_news.py --no-rednote` skips it.
 
 ### Linux / cron
 
@@ -241,10 +245,12 @@ news_collector/
 │   └── default_questions.md # Standing questions (answered every day)
 ├── scripts/
 │   ├── fetch_news.py        # RSS fetching + keyword filtering
+│   ├── textmatch.py         # Whole-word keyword and title matching
+│   ├── links.py             # Short link refs for LLM prompts
 │   ├── analyze_news.py      # Claude API analysis
 │   ├── weekly_summary.py    # Friday weekly synthesis
 │   ├── notify.py            # Telegram digests and sending, one bot per stream (--test)
-│   ├── alert_news.py        # Near-real-time headline alerts (no API calls)
+│   ├── alert_news.py        # Near-real-time headline alerts (Chinese, one per event)
 │   ├── fetch_papers.py      # Paper fetching, dedup, scoring
 │   ├── analyze_papers.py    # Paper triage + paper report
 │   ├── run_papers.py        # Paper-report entry point (Mon/Wed/Sat)

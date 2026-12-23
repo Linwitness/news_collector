@@ -7,7 +7,8 @@ promising ones (at most rednote.notes_per_run) the way a user would (click, read
 go back), and asks the LLM which are timely news/events. Each significant note
 becomes a Telegram item: a hyperlinked title, then a short Chinese paragraph.
 
-alert_news.py calls collect() every hour and sends these items in the same
+alert_news.py calls collect() every rednote.every_hours hours (counted from the
+first poll of the day) and sends these items in the same
 message as the news headlines. Run manually:
     python3 scripts/rednote_digest.py --login    # one-time: scan the QR code in the browser window
     python3 scripts/rednote_digest.py --dry-run  # print notes + message; don't send or update state
@@ -87,6 +88,13 @@ NOTE_JS = """id => {
           tags: (n.tagList || []).map(t => t.name).filter(Boolean),
           likes: i.likedCount || '', comments: i.commentCount || ''};
 }"""
+
+# What a page that should have been a note actually is (title, state keys, start of the text).
+PAGE_INFO_JS = """() => ({
+  title: document.title,
+  state: Object.keys(window.__INITIAL_STATE__ || {}).join(','),
+  text: (document.body ? document.body.innerText : '').replace(/\\s+/g, ' ').trim().slice(0, 200),
+})"""
 
 FEED_READY_JS = """() => {
   const s = window.__INITIAL_STATE__;
@@ -278,11 +286,27 @@ id | type | author | title
     return ids
 
 
+def _snapshot_note_page(page, nid: str) -> None:
+    """Record what rednote showed instead of a note: logs/rednote_note_error.png plus one log line.
+
+    Added 2026-11-22: twice the session was logged out right after a note click landed on a
+    page with no note data. Never raises, so diagnostics can't break a run.
+    """
+    try:
+        info = page.evaluate(PAGE_INFO_JS)
+        page.screenshot(path=os.path.join(BASE_DIR, "logs", "rednote_note_error.png"))
+        print(f"  rednote note page ({nid}): url={page.url} title={info['title']!r} "
+              f"state={info['state']} text={info['text']!r}; screenshot logs/rednote_note_error.png")
+    except Exception as e:
+        print(f"  rednote note page ({nid}): snapshot failed ({type(e).__name__})")
+
+
 def _open_notes(page, cards: list) -> list:
     """Open each card like a user (click, read, go back); return the full notes."""
-    from playwright.sync_api import TimeoutError as PWTimeout
+    from playwright.sync_api import Error as PWError, TimeoutError as PWTimeout
 
     notes = []
+    snapped = False
     for card in cards:
         time.sleep(random.uniform(2, 5))
         nid = card["id"]
@@ -300,7 +324,13 @@ def _open_notes(page, cards: list) -> list:
             notes.append({**card, **{k: v for k, v in detail.items() if v},
                           "desc": _clean_desc(detail["desc"])})
         except PWTimeout:
+            if not snapped:
+                _snapshot_note_page(page, nid)
+                snapped = True
             print(f"  WARNING: could not open note {nid}; skipping")
+        except PWError:
+            _snapshot_note_page(page, nid)
+            raise
         # The note opens as an overlay on its own URL; going back closes it.
         try:
             if "/discovery/item/" in page.url or "/explore/" in page.url:
