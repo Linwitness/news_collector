@@ -30,6 +30,7 @@ import requests
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(BASE_DIR, "scripts"))
 
+from feed import append_feed
 from fetch_news import load_config, parse_published, score_article, clean_html
 from llm import create, get_llm
 from notify import send_telegram
@@ -333,6 +334,9 @@ def run(dry_run: bool = False, rednote: bool = True) -> int:
                 seen[a["link"]] = now
             save_seen(state_file, seen)
             save_seen(events_file, events + [{"title": a["event"], "ts": now} for a in alerts])
+            append_feed("headlines", [{
+                "title": a["title"], "title_en": a["event"], "url": a["link"], "source": a["source"],
+                "topic": a["topic_name"], "others": a["others"]} for a in alerts])
             rednote_commit()
 
         if not alerts and not rednote_items:

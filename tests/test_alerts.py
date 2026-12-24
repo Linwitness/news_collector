@@ -8,6 +8,8 @@ from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
 
 import alert_news
+import feed
+import rednote_digest
 from alert_news import format_alert, merge_articles
 
 
@@ -60,7 +62,7 @@ class Merge(unittest.TestCase):
 class Run(unittest.TestCase):
     """run() against a temporary state directory."""
 
-    def poll(self, state, titles, send):
+    def poll(self, state, titles, send, feed_dir=None):
         settings = {"alert_state_path": os.path.join(state, "seen_urls.json")}
         found = {a["link"]: a for a in map(art, titles)}
         with mock.patch.object(alert_news, "load_config", return_value=([], [], settings)), \
@@ -68,6 +70,7 @@ class Run(unittest.TestCase):
                 mock.patch.object(alert_news, "collect_candidates", return_value=found), \
                 mock.patch.object(alert_news, "create", side_effect=RuntimeError("down")), \
                 mock.patch.object(alert_news, "get_llm"), \
+                mock.patch.object(feed, "FEED_DIR", feed_dir or os.path.join(state, "feed")), \
                 mock.patch.object(alert_news, "send_telegram", send):
             return alert_news.run(rednote=False)
 
@@ -82,6 +85,51 @@ class Run(unittest.TestCase):
             again.assert_not_called()
             with open(os.path.join(state, "seen_urls.json")) as f:
                 self.assertEqual(len(json.load(f)), 2)
+
+    def test_feed_gets_what_was_sent(self):
+        with tempfile.TemporaryDirectory() as state:
+            path = os.path.join(state, "feed", "headlines.jsonl")
+            self.poll(state, [A], mock.Mock(side_effect=OSError("x")))
+            self.assertFalse(os.path.exists(path))
+            self.poll(state, [A], mock.Mock())
+            self.poll(state, ["BREAKING: " + A], mock.Mock())
+            with open(path, encoding="utf-8") as f:
+                rows = [json.loads(line) for line in f]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual((rows[0]["title_en"], rows[0]["url"], rows[0]["source"]),
+                             (A, art(A)["link"], "Reuters"))
+            self.assertTrue(rows[0]["id"] and rows[0]["ts"] and rows[0]["topic"])
+
+    def test_broken_feed_does_not_stop_alerts(self):
+        with tempfile.TemporaryDirectory() as state:
+            send = mock.Mock()
+            self.assertEqual(self.poll(state, [A], send, feed_dir="/dev/null/feed"), 0)
+            send.assert_called_once()
+            self.assertEqual(self.poll(state, [A], again := mock.Mock()), 0)  # marked seen
+            again.assert_not_called()
+
+
+class RednoteFeed(unittest.TestCase):
+    def test_saved_only_on_commit(self):
+        note = {"id": "n1", "token": "t=1", "title": "", "desc": "正文", "author": "作者", "time": 1766400000000}
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = {**rednote_digest.DEFAULTS, "state_path": os.path.join(tmp, "seen.json")}
+            with mock.patch.object(feed, "FEED_DIR", os.path.join(tmp, "feed")), \
+                    mock.patch.object(rednote_digest, "_load_dotenv"), \
+                    mock.patch.object(rednote_digest, "load_settings", return_value=({}, cfg)), \
+                    mock.patch.object(rednote_digest, "state_dir_for", return_value=tmp), \
+                    mock.patch.object(rednote_digest, "fetch_notes", return_value=([note], [note])), \
+                    mock.patch.object(rednote_digest, "pick_significant", return_value=[(note, "摘要")]):
+                items, commit = rednote_digest.collect()
+                path = os.path.join(tmp, "feed", "rednote.jsonl")
+                self.assertFalse(os.path.exists(path))
+                commit()
+            with open(path, encoding="utf-8") as f:
+                row = json.loads(f.read())
+        self.assertEqual((row["id"], row["title"], row["body"], row["author"]), ("rednote-n1", "正文", "摘要", "作者"))
+        self.assertEqual(row["posted"], "2025-12-22T10:40:00+00:00")
+        self.assertIn("/item/n1?xsec_token=t%3D1&xsec_source=pc_feed", row["url"])
+        self.assertIn("&amp;xsec_source=pc_feed\">正文</a> · 作者", items[0])  # the message is unchanged
 
 
 if __name__ == "__main__":

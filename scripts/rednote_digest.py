@@ -36,6 +36,7 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(BASE_DIR, "scripts"))
 
 from alert_news import _load_dotenv, load_seen, save_seen
+from feed import append_feed
 from llm import create, get_llm
 from notify import send_telegram
 
@@ -436,13 +437,26 @@ def _posted(ms) -> str:
     return f"{stamp}（{age}）"
 
 
-def format_item(note: dict, summary: str) -> str:
-    """Telegram HTML: hyperlinked title · author · post time, then the paragraph."""
+def _title_and_link(note: dict) -> tuple:
     title = note.get("title") or note.get("desc", "")[:30] or "（无标题）"
     link = NOTE_LINK.format(id=note["id"])
     if note.get("token"):
         # Without the feed's xsec_token rednote answers 300031 "当前笔记暂时无法浏览".
         link += "?" + urlencode({"xsec_token": note["token"], "xsec_source": "pc_feed"})
+    return title, link
+
+
+def feed_item(note: dict, summary: str) -> dict:
+    """The same note for the phone app (feed.py)."""
+    title, link = _title_and_link(note)
+    posted = note.get("time") and datetime.fromtimestamp(note["time"] / 1000, timezone.utc).isoformat()
+    return {"id": f"rednote-{note['id']}", "title": title, "url": link, "body": summary,
+            "author": note.get("author", ""), "posted": posted}
+
+
+def format_item(note: dict, summary: str) -> str:
+    """Telegram HTML: hyperlinked title · author · post time, then the paragraph."""
+    title, link = _title_and_link(note)
     posted = _posted(note.get("time"))
     return (f"📕 <a href=\"{html.escape(link, quote=True)}\">{html.escape(title)}</a>"
             f" · {html.escape(note.get('author', ''))}"
@@ -524,6 +538,7 @@ def collect(dry_run: bool = False, headed: bool = False):
                 seen_now[c["id"]] = now
             save_seen(state_file, seen_now)
         print(f"  rednote: {len(cards)} note(s) marked seen.")
+        append_feed("rednote", [feed_item(n, s) for n, s in picks])
 
     return [format_item(n, s) for n, s in picks], commit
 
